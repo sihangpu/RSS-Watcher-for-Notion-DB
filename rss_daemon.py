@@ -34,6 +34,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "rss_url": rss_watcher.DEFAULT_RSS_URL,
     "rss_source_name": rss_watcher.DEFAULT_SOURCE_NAME,
     "rss_user_agent": "",
+    "rss_fetch_retries": rss_watcher.DEFAULT_FETCH_RETRIES,
+    "rss_fetch_retry_delay_seconds": rss_watcher.DEFAULT_FETCH_RETRY_DELAY_SECONDS,
     "interval_minutes": 60,
     "seen_state_path": "",
     "seen_state_max_items": rss_watcher.DEFAULT_SEEN_STATE_MAX_ITEMS,
@@ -51,6 +53,8 @@ ENV_OVERRIDES = {
     "rss_url": "RSS_URL",
     "rss_source_name": "RSS_SOURCE_NAME",
     "rss_user_agent": "RSS_USER_AGENT",
+    "rss_fetch_retries": "RSS_FETCH_RETRIES",
+    "rss_fetch_retry_delay_seconds": "RSS_FETCH_RETRY_DELAY_SECONDS",
     "interval_minutes": "RSS_INTERVAL_MINUTES",
     "seen_state_path": "RSS_SEEN_STATE_PATH",
     "seen_state_max_items": "RSS_SEEN_STATE_MAX_ITEMS",
@@ -68,6 +72,8 @@ NOTION_DATABASE_NAME=RSS Feeds
 RSS_URL=https://eprint.iacr.org/rss/rss.xml?format=nonstandard
 RSS_SOURCE_NAME=IACR ePrint
 RSS_USER_AGENT=
+RSS_FETCH_RETRIES=3
+RSS_FETCH_RETRY_DELAY_SECONDS=5
 RSS_INTERVAL_MINUTES=60
 RSS_SEEN_STATE_PATH=
 RSS_SEEN_STATE_MAX_ITEMS=10000
@@ -82,12 +88,20 @@ def normalize_config(config: dict[str, Any]) -> dict[str, Any]:
     integer_defaults = {
         "interval_minutes": 60,
         "seen_state_max_items": rss_watcher.DEFAULT_SEEN_STATE_MAX_ITEMS,
+        "rss_fetch_retries": rss_watcher.DEFAULT_FETCH_RETRIES,
+        "rss_fetch_retry_delay_seconds": rss_watcher.DEFAULT_FETCH_RETRY_DELAY_SECONDS,
         "log_max_bytes": 1_000_000,
         "log_backup_count": 3,
     }
+    minimums = {
+        "rss_fetch_retry_delay_seconds": 0,
+    }
     for key, default in integer_defaults.items():
         try:
-            normalized[key] = max(1, int(normalized.get(key) or default))
+            raw_value = normalized.get(key)
+            if raw_value is None or raw_value == "":
+                raw_value = default
+            normalized[key] = max(minimums.get(key, 1), int(raw_value))
         except (TypeError, ValueError):
             normalized[key] = default
     for key in DEFAULT_CONFIG:
@@ -155,6 +169,8 @@ def watcher_environment(config: dict[str, Any]):
         "RSS_URL": config["rss_url"],
         "RSS_SOURCE_NAME": config["rss_source_name"],
         "RSS_USER_AGENT": config["rss_user_agent"],
+        "RSS_FETCH_RETRIES": str(config["rss_fetch_retries"]),
+        "RSS_FETCH_RETRY_DELAY_SECONDS": str(config["rss_fetch_retry_delay_seconds"]),
         "RSS_SEEN_STATE_PATH": config["seen_state_path"],
         "RSS_SEEN_STATE_MAX_ITEMS": str(config["seen_state_max_items"]),
         "RSS_BOOTSTRAP_SEEN": config["bootstrap_seen"],
@@ -279,6 +295,8 @@ def watch_forever() -> None:
                     result["skipped_seen"],
                     result["bootstrapped_seen"],
                 )
+            except rss_watcher.TransientRSSFetchError as exc:
+                logger.warning("Run skipped after transient RSS fetch failure: %s", exc)
             except Exception:
                 logger.exception("Run failed.")
             interval_seconds = int(config["interval_minutes"]) * 60
@@ -395,6 +413,8 @@ def service_status() -> dict[str, Any]:
         "env_path": str(ENV_PATH),
         "seen_state_path": str(seen_path),
         "seen_state_max_items": config["seen_state_max_items"],
+        "rss_fetch_retries": config["rss_fetch_retries"],
+        "rss_fetch_retry_delay_seconds": config["rss_fetch_retry_delay_seconds"],
         "log_path": str(LOG_PATH),
         "log_max_bytes": config["log_max_bytes"],
         "log_backup_count": config["log_backup_count"],
@@ -450,7 +470,9 @@ def main() -> int:
         f"running={status['running']} pid={status['pid'] or ''} "
         f"task_installed={status['task_installed']} config={status['config_path']} "
         f"env={status['env_path']} seen_state={status['seen_state_path']} "
-        f"seen_state_max_items={status['seen_state_max_items']} log={status['log_path']} "
+        f"seen_state_max_items={status['seen_state_max_items']} "
+        f"rss_fetch_retries={status['rss_fetch_retries']} "
+        f"rss_fetch_retry_delay_seconds={status['rss_fetch_retry_delay_seconds']} log={status['log_path']} "
         f"log_max_bytes={status['log_max_bytes']} log_backup_count={status['log_backup_count']}"
     )
     return 0

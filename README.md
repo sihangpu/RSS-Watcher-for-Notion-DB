@@ -23,6 +23,8 @@ Set these environment variables:
 | `RSS_SOURCE_NAME` | no | Source label written to Notion. Defaults to `IACR ePrint`. |
 | `RSS_LIMIT` | no | Maximum items to process from the feed. Defaults to all items. |
 | `RSS_USER_AGENT` | no | User-Agent used for RSS fetches. Defaults to a browser-like Chrome User-Agent to avoid feeds rejecting generic crawler clients. |
+| `RSS_FETCH_RETRIES` | no | Number of attempts for transient RSS network failures such as TLS EOFs and read timeouts. Defaults to `3`. |
+| `RSS_FETCH_RETRY_DELAY_SECONDS` | no | Delay between transient RSS fetch attempts. Defaults to `5`; set to `0` to retry immediately. |
 | `RSS_SEEN_STATE_PATH` | no | Local JSON file used to remember RSS items that have already been parsed. Defaults to `rss_seen_state.json`. |
 | `RSS_SEEN_STATE_MAX_ITEMS` | no | Maximum remembered RSS items in the local seen-state file. Defaults to `10000`. |
 | `RSS_BOOTSTRAP_SEEN` | no | When `1`, the first run records all currently visible RSS items as already seen and creates nothing. Defaults to `1`. |
@@ -97,6 +99,8 @@ NOTION_DATABASE_NAME=RSS Feeds
 RSS_URL=https://eprint.iacr.org/rss/rss.xml?format=nonstandard
 RSS_SOURCE_NAME=IACR ePrint
 RSS_INTERVAL_MINUTES=60
+RSS_FETCH_RETRIES=3
+RSS_FETCH_RETRY_DELAY_SECONDS=5
 RSS_SEEN_STATE_PATH=
 RSS_SEEN_STATE_MAX_ITEMS=10000
 RSS_BOOTSTRAP_SEEN=1
@@ -124,5 +128,6 @@ The daemon reads settings from `rss_config.json`, then `.env`, then real environ
 Token-bearing local files such as `.env`, `.env.*`, and `rss_config.json` are ignored by git.
 The seen-state file `rss_seen_state.json` is also ignored by git and should stay on the machine running the daemon.
 Logs are written to `rss_watcher.log`, which is also ignored. The daemon rotates logs at `RSS_LOG_MAX_BYTES` and keeps `RSS_LOG_BACKUP_COUNT` old files.
+Transient RSS network failures are retried according to `RSS_FETCH_RETRIES`; if all attempts fail, the daemon skips that run, logs a warning, and tries again on the next interval.
 
 `--install-startup` starts the watcher when the Windows user signs in after power on. Starting before sign-in requires an elevated boot task; run `python rss_daemon.py --install-boot` from an administrator PowerShell if you need that behavior.

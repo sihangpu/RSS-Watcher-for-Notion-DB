@@ -9,6 +9,8 @@ import html
 import json
 import os
 import re
+import ssl
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -28,6 +30,8 @@ BROWSER_USER_AGENT = (
     "Chrome/126.0.0.0 Safari/537.36"
 )
 RSS_ACCEPT_HEADER = "application/rss+xml, application/xml;q=0.9, text/xml;q=0.8, */*;q=0.7"
+DEFAULT_FETCH_RETRIES = 3
+DEFAULT_FETCH_RETRY_DELAY_SECONDS = 5
 ABSTRACT_CHARACTER_LIMIT = 2000
 NOTION_TEXT_LIMIT = 2000
 NOTION_EQUATION_LIMIT = 1000
@@ -83,11 +87,29 @@ class NotionAPIError(RuntimeError):
         self.body = body
 
 
+class TransientRSSFetchError(RuntimeError):
+    def __init__(self, url: str, attempts: int, reason: BaseException) -> None:
+        super().__init__(f"RSS fetch failed after {attempts} attempts for {url}: {reason}")
+        self.url = url
+        self.attempts = attempts
+        self.reason = reason
+
+
 def getenv_required(name: str) -> str:
     value = os.getenv(name)
     if not value:
         raise SystemExit(f"Missing required environment variable: {name}")
     return value
+
+
+def env_int(name: str, default: int, minimum: int = 1) -> int:
+    value = os.getenv(name, "").strip()
+    if not value:
+        return default
+    try:
+        return max(minimum, int(value))
+    except ValueError:
+        return default
 
 
 def request_json(url: str, token: str, method: str = "GET", payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -118,17 +140,26 @@ def fetch_text(url: str) -> str:
         "Cache-Control": "no-cache",
     }
     req = urllib.request.Request(url, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=30) as response:
-            content_type = response.headers.get("content-type", "")
-            text = response.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")[:500]
-        raise RuntimeError(
-            f"RSS fetch failed with HTTP {exc.code}. The request used a browser-like User-Agent; "
-            f"if the origin still blocks the runtime IP, run from an allowed network or configure RSS_USER_AGENT. "
-            f"Response body starts with: {body!r}"
-        ) from exc
+    attempts = env_int("RSS_FETCH_RETRIES", DEFAULT_FETCH_RETRIES)
+    retry_delay_seconds = env_int("RSS_FETCH_RETRY_DELAY_SECONDS", DEFAULT_FETCH_RETRY_DELAY_SECONDS, minimum=0)
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as response:
+                content_type = response.headers.get("content-type", "")
+                text = response.read().decode("utf-8", errors="replace")
+            break
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")[:500]
+            raise RuntimeError(
+                f"RSS fetch failed with HTTP {exc.code}. The request used a browser-like User-Agent; "
+                f"if the origin still blocks the runtime IP, run from an allowed network or configure RSS_USER_AGENT. "
+                f"Response body starts with: {body!r}"
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, ConnectionError, ssl.SSLError) as exc:
+            if attempt >= attempts:
+                raise TransientRSSFetchError(url, attempts, exc) from exc
+            if retry_delay_seconds:
+                time.sleep(retry_delay_seconds)
     if "html" in content_type.lower() or not text.lstrip().startswith("<"):
         raise RuntimeError(
             f"RSS endpoint did not return XML (content-type={content_type!r}). "
