@@ -78,17 +78,27 @@ If IACR rejects an automated runtime, override the RSS headers instead of relyin
 RSS_USER_AGENT="Mozilla/5.0 ..." NOTION_TOKEN=secret_... python3 rss_watcher.py
 ```
 
-## Background watcher on Windows
+## Background watcher on macOS
 
-The CLI daemon can run the watcher in the background every hour and install a Windows Task Scheduler entry.
-Use the same Python 3 executable for setup and startup; the scheduled task reuses the interpreter that runs `rss_daemon.py`.
+The CLI daemon can run the watcher in the background every hour and install a per-user macOS LaunchAgent. The LaunchAgent starts when you sign in and reuses the Python 3 interpreter that runs `rss_daemon.py` during setup.
 
 Create an ignored local `.env` file:
 
-```powershell
-python rss_daemon.py --init-env
-notepad .env
+```bash
+python3 rss_daemon.py --init-env
+open -e .env
 ```
+
+Include the script name: `python3 rss_daemon.py --init-env`. Running `python --init-env` passes an unknown option directly to Python and does not invoke the RSS daemon. On macOS, the generated `.env` is restricted to the current user (`0600`) because it contains the Notion token.
+
+If `python rss_daemon.py ...` reports a missing `libssl.1.1.dylib`, that `python` is an outdated pyenv build linked to the removed Homebrew OpenSSL 1.1 library. Use the working Homebrew interpreter explicitly:
+
+```bash
+/opt/homebrew/bin/python3 rss_daemon.py --init-env
+/opt/homebrew/bin/python3 rss_daemon.py --install-startup
+```
+
+Installing the startup service with this interpreter records its full executable path in the LaunchAgent, so it will not use the broken pyenv shim after login.
 
 Fill in at least these values:
 
@@ -110,18 +120,18 @@ RSS_LOG_BACKUP_COUNT=3
 
 Then run:
 
-```powershell
-python rss_daemon.py --once --limit 1
-python rss_daemon.py --start
-python rss_daemon.py --install-startup
-python rss_daemon.py --status
+```bash
+python3 rss_daemon.py --once --limit 1
+python3 rss_daemon.py --start
+python3 rss_daemon.py --install-startup
+python3 rss_daemon.py --status
 ```
 
 Useful management commands:
 
-```powershell
-python rss_daemon.py --stop
-python rss_daemon.py --uninstall-startup
+```bash
+python3 rss_daemon.py --stop
+python3 rss_daemon.py --uninstall-startup
 ```
 
 The daemon reads settings from `rss_config.json`, then `.env`, then real environment variables. Later sources override earlier ones.
@@ -130,4 +140,32 @@ The seen-state file `rss_seen_state.json` is also ignored by git and should stay
 Logs are written to `rss_watcher.log`, which is also ignored. The daemon rotates logs at `RSS_LOG_MAX_BYTES` and keeps `RSS_LOG_BACKUP_COUNT` old files.
 Transient RSS network failures are retried according to `RSS_FETCH_RETRIES`; if all attempts fail, the daemon skips that run, logs a warning, and tries again on the next interval.
 
-`--install-startup` starts the watcher when the Windows user signs in after power on. Starting before sign-in requires an elevated boot task; run `python rss_daemon.py --install-boot` from an administrator PowerShell if you need that behavior.
+`--install-startup` writes `~/Library/LaunchAgents/com.rss-notion.watcher.plist`, loads it with `launchctl`, and starts the watcher for the current macOS login session. It does not store the Notion token in the plist; settings continue to come from the ignored `.env` file. A pre-login system LaunchDaemon would require administrator privileges and is intentionally not installed.
+
+## Windows startup
+
+The same CLI remains compatible with Windows. To start after the current user signs in, run this from a normal PowerShell:
+
+```powershell
+python rss_daemon.py --install-startup
+```
+
+The login task uses the current user's Windows SID and interactive token, waits 30 seconds after login, and is allowed to run on battery power. Installation also starts it immediately.
+
+To start before sign-in, open PowerShell **as Administrator** and install the boot task:
+
+```powershell
+python rss_daemon.py --install-boot
+```
+
+The boot task runs as Windows `SYSTEM`, waits one minute after boot so core services can initialize, and also has a login fallback trigger. Task Scheduler ignores the fallback if the boot instance is already running. The task retries three times after an unexpected process failure and can run on battery power. Installation starts the task immediately as a health check; `python rss_daemon.py --status` should report `running=True` shortly afterward.
+
+`--install-boot` replaces an older task with the same name, so rerun it after upgrading from an earlier version. The `SYSTEM` account must be able to read the project directory and its `.env` file. Avoid an encrypted user-only directory; if necessary, move the project to a machine-readable location such as `C:\RSS` and reinstall the task from there.
+
+Windows management commands are the same:
+
+```powershell
+python rss_daemon.py --status
+python rss_daemon.py --stop
+python rss_daemon.py --uninstall-startup
+```
