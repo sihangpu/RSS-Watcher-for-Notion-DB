@@ -9,7 +9,17 @@ import html
 import json
 import os
 import re
-import ssl
+import sys
+try:
+    import ssl
+except ImportError as exc:
+    if sys.platform == "darwin" and any(marker in str(exc) for marker in ("_ssl", "libssl", "libcrypto")):
+        raise SystemExit(
+            "This Python installation cannot load SSL. Its OpenSSL library is missing or incompatible.\n"
+            "Run the watcher with the working Homebrew interpreter instead:\n"
+            "  /opt/homebrew/bin/python3 rss_watcher.py"
+        ) from None
+    raise
 import time
 import urllib.error
 import urllib.request
@@ -24,8 +34,15 @@ DEFAULT_NOTION_VERSION = "2026-03-11"
 DATA_SOURCE_NOTION_VERSION = "2025-09-03"
 DEFAULT_DATABASE_NAME = "RSS Feeds"
 DEFAULT_SEEN_STATE_MAX_ITEMS = 10_000
+_BROWSER_PLATFORM = (
+    "Macintosh; Intel Mac OS X 10_15_7"
+    if sys.platform == "darwin"
+    else "Windows NT 10.0; Win64; x64"
+    if os.name == "nt"
+    else "X11; Linux x86_64"
+)
 BROWSER_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    f"Mozilla/5.0 ({_BROWSER_PLATFORM}) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/126.0.0.0 Safari/537.36"
 )

@@ -1,21 +1,36 @@
 #!/usr/bin/env python3
-"""Background runner and Windows startup helpers for the RSS watcher."""
+"""Background runner and startup helpers for the RSS watcher."""
 
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import logging
 import os
+import plistlib
 import subprocess
 import sys
+import tempfile
 import time
+import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
-import rss_watcher
+try:
+    import ssl  # Validate the interpreter before importing network-dependent modules.
+    import rss_watcher
+except ImportError as exc:
+    if sys.platform == "darwin" and any(marker in str(exc) for marker in ("_ssl", "libssl", "libcrypto")):
+        raise SystemExit(
+            "This Python installation cannot load SSL. Its OpenSSL library is missing or incompatible.\n"
+            "Run the daemon with the working Homebrew interpreter instead:\n"
+            "  /opt/homebrew/bin/python3 rss_daemon.py <command>\n"
+            "If a startup service was installed with the broken interpreter, reinstall it using that command."
+        ) from None
+    raise
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "rss_config.json"
@@ -24,6 +39,8 @@ LOG_PATH = ROOT / "rss_watcher.log"
 PID_PATH = ROOT / "rss_daemon.pid"
 STOP_PATH = ROOT / "rss_daemon.stop"
 TASK_NAME = "RSS-Notion-Watcher"
+LAUNCH_AGENT_LABEL = "com.rss-notion.watcher"
+LAUNCH_AGENT_PATH = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCH_AGENT_LABEL}.plist"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "notion_token": "",
@@ -152,10 +169,12 @@ def save_config(config: dict[str, Any], path: Path = CONFIG_PATH) -> None:
 
 
 def init_env_file(path: Path = ENV_PATH) -> bool:
-    if path.exists():
-        return False
-    path.write_text(ENV_TEMPLATE, encoding="utf-8")
-    return True
+    created = not path.exists()
+    if created:
+        path.write_text(ENV_TEMPLATE, encoding="utf-8")
+    if os.name != "nt":
+        path.chmod(0o600)
+    return created
 
 
 @contextmanager
@@ -259,7 +278,10 @@ def is_pid_running(pid: int | None) -> bool:
             text=True,
             check=False,
         )
-        return str(pid) in result.stdout
+        for row in csv.reader(result.stdout.splitlines()):
+            if len(row) >= 2 and row[1].strip() == str(pid):
+                return True
+        return False
     try:
         os.kill(pid, 0)
     except OSError:
@@ -317,8 +339,9 @@ def pythonw_executable() -> str:
     return str(executable)
 
 
-def background_command() -> list[str]:
-    return [pythonw_executable(), str(ROOT / "rss_daemon.py"), "--watch"]
+def background_command(*, managed: bool = False) -> list[str]:
+    action = "--managed-watch" if managed else "--watch"
+    return [pythonw_executable(), str(ROOT / "rss_daemon.py"), action]
 
 
 def start_background() -> bool:
@@ -333,6 +356,9 @@ def start_background() -> bool:
     }
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        # Detach the watcher from the terminal that invoked --start.
+        kwargs["start_new_session"] = True
     subprocess.Popen(background_command(), **kwargs)
     return True
 
@@ -352,52 +378,246 @@ def stop_background(timeout_seconds: int = 30) -> bool:
     return False
 
 
-def install_startup_task(trigger: str = "logon") -> subprocess.CompletedProcess[str]:
-    if os.name != "nt":
-        raise RuntimeError("Windows Task Scheduler is only available on Windows.")
-    schedule = "ONSTART" if trigger == "boot" else "ONLOGON"
-    task_command = subprocess.list2cmdline(background_command())
-    return subprocess.run(
-        [
-            "schtasks",
-            "/Create",
-            "/TN",
-            TASK_NAME,
-            "/SC",
-            schedule,
-            "/TR",
-            task_command,
-            "/RL",
-            "LIMITED",
-            "/F",
-        ],
+def windows_boot_task_xml() -> bytes:
+    """Build a resilient SYSTEM task with boot and login fallback triggers."""
+    namespace = "http://schemas.microsoft.com/windows/2004/02/mit/task"
+    ET.register_namespace("", namespace)
+
+    def element(parent: ET.Element, name: str, text: str | None = None) -> ET.Element:
+        child = ET.SubElement(parent, f"{{{namespace}}}{name}")
+        child.text = text
+        return child
+
+    task = ET.Element(f"{{{namespace}}}Task", {"version": "1.4"})
+    registration = element(task, "RegistrationInfo")
+    element(registration, "Description", "RSS-to-Notion watcher; starts at boot with a login fallback.")
+
+    triggers = element(task, "Triggers")
+    boot_trigger = element(triggers, "BootTrigger")
+    element(boot_trigger, "Enabled", "true")
+    element(boot_trigger, "Delay", "PT1M")
+    logon_trigger = element(triggers, "LogonTrigger")
+    element(logon_trigger, "Enabled", "true")
+    element(logon_trigger, "Delay", "PT30S")
+
+    principals = element(task, "Principals")
+    principal = element(principals, "Principal")
+    principal.set("id", "System")
+    element(principal, "UserId", "S-1-5-18")
+    element(principal, "LogonType", "ServiceAccount")
+    element(principal, "RunLevel", "HighestAvailable")
+
+    settings = element(task, "Settings")
+    element(settings, "MultipleInstancesPolicy", "IgnoreNew")
+    element(settings, "DisallowStartIfOnBatteries", "false")
+    element(settings, "StopIfGoingOnBatteries", "false")
+    element(settings, "AllowHardTerminate", "true")
+    element(settings, "StartWhenAvailable", "true")
+    element(settings, "RunOnlyIfNetworkAvailable", "false")
+    element(settings, "ExecutionTimeLimit", "PT0S")
+    restart = element(settings, "RestartOnFailure")
+    element(restart, "Interval", "PT1M")
+    element(restart, "Count", "3")
+
+    actions = element(task, "Actions")
+    actions.set("Context", "System")
+    exec_action = element(actions, "Exec")
+    element(exec_action, "Command", pythonw_executable())
+    element(exec_action, "Arguments", subprocess.list2cmdline([str(ROOT / "rss_daemon.py"), "--managed-watch"]))
+    element(exec_action, "WorkingDirectory", str(ROOT))
+    return ET.tostring(task, encoding="utf-16", xml_declaration=True)
+
+
+def windows_current_user_sid() -> str:
+    result = subprocess.run(
+        ["whoami", "/user", "/fo", "csv", "/nh"],
         capture_output=True,
         text=True,
         check=False,
     )
+    if result.returncode == 0:
+        rows = list(csv.reader(result.stdout.splitlines()))
+        if rows and len(rows[0]) >= 2 and rows[0][1].strip().startswith("S-"):
+            return rows[0][1].strip()
+    details = (result.stderr or result.stdout).strip()
+    raise RuntimeError(f"Could not determine the current Windows user SID: {details}")
+
+
+def windows_logon_task_xml(user_sid: str) -> bytes:
+    """Build a per-user task that tolerates battery use and process failures."""
+    namespace = "http://schemas.microsoft.com/windows/2004/02/mit/task"
+    ET.register_namespace("", namespace)
+
+    def element(parent: ET.Element, name: str, text: str | None = None) -> ET.Element:
+        child = ET.SubElement(parent, f"{{{namespace}}}{name}")
+        child.text = text
+        return child
+
+    task = ET.Element(f"{{{namespace}}}Task", {"version": "1.4"})
+    registration = element(task, "RegistrationInfo")
+    element(registration, "Description", "RSS-to-Notion watcher; starts when the current user signs in.")
+
+    triggers = element(task, "Triggers")
+    logon_trigger = element(triggers, "LogonTrigger")
+    element(logon_trigger, "Enabled", "true")
+    element(logon_trigger, "UserId", user_sid)
+    element(logon_trigger, "Delay", "PT30S")
+
+    principals = element(task, "Principals")
+    principal = element(principals, "Principal")
+    principal.set("id", "User")
+    element(principal, "UserId", user_sid)
+    element(principal, "LogonType", "InteractiveToken")
+    element(principal, "RunLevel", "LeastPrivilege")
+
+    settings = element(task, "Settings")
+    element(settings, "MultipleInstancesPolicy", "IgnoreNew")
+    element(settings, "DisallowStartIfOnBatteries", "false")
+    element(settings, "StopIfGoingOnBatteries", "false")
+    element(settings, "AllowHardTerminate", "true")
+    element(settings, "StartWhenAvailable", "true")
+    element(settings, "RunOnlyIfNetworkAvailable", "false")
+    element(settings, "ExecutionTimeLimit", "PT0S")
+    restart = element(settings, "RestartOnFailure")
+    element(restart, "Interval", "PT1M")
+    element(restart, "Count", "3")
+
+    actions = element(task, "Actions")
+    actions.set("Context", "User")
+    exec_action = element(actions, "Exec")
+    element(exec_action, "Command", pythonw_executable())
+    element(exec_action, "Arguments", subprocess.list2cmdline([str(ROOT / "rss_daemon.py"), "--managed-watch"]))
+    element(exec_action, "WorkingDirectory", str(ROOT))
+    return ET.tostring(task, encoding="utf-16", xml_declaration=True)
+
+
+def start_installed_windows_task(create_result: subprocess.CompletedProcess[str]) -> subprocess.CompletedProcess[str]:
+    if create_result.returncode != 0:
+        return create_result
+    start_result = subprocess.run(
+        ["schtasks", "/Run", "/TN", TASK_NAME],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if start_result.returncode != 0:
+        return start_result
+    messages = [message.strip() for message in (create_result.stdout, start_result.stdout) if message.strip()]
+    start_result.stdout = "\n".join(messages)
+    return start_result
+
+
+def register_windows_task(task_xml: bytes) -> subprocess.CompletedProcess[str]:
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".xml", delete=False) as task_file:
+            temp_path = Path(task_file.name)
+            task_file.write(task_xml)
+        create_result = subprocess.run(
+            ["schtasks", "/Create", "/TN", TASK_NAME, "/XML", str(temp_path), "/F"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return start_installed_windows_task(create_result)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def install_windows_boot_task() -> subprocess.CompletedProcess[str]:
+    return register_windows_task(windows_boot_task_xml())
+
+
+def install_windows_logon_task() -> subprocess.CompletedProcess[str]:
+    return register_windows_task(windows_logon_task_xml(windows_current_user_sid()))
+
+
+def install_startup_task(trigger: str = "logon") -> subprocess.CompletedProcess[str]:
+    if os.name == "nt":
+        if trigger == "boot":
+            return install_windows_boot_task()
+        return install_windows_logon_task()
+
+    if sys.platform != "darwin":
+        raise RuntimeError("Automatic startup is supported on Windows and macOS only.")
+    if trigger == "boot":
+        raise RuntimeError(
+            "macOS boot services require a system LaunchDaemon and administrator privileges. "
+            "Use --install-startup to install a per-user LaunchAgent instead."
+        )
+
+    LAUNCH_AGENT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    launch_agent = {
+        "Label": LAUNCH_AGENT_LABEL,
+        "ProgramArguments": background_command(managed=True),
+        "WorkingDirectory": str(ROOT),
+        "RunAtLoad": True,
+        "ProcessType": "Background",
+        "KeepAlive": {"SuccessfulExit": False},
+        "ThrottleInterval": 10,
+    }
+    LAUNCH_AGENT_PATH.write_bytes(plistlib.dumps(launch_agent, sort_keys=False))
+
+    domain = f"gui/{os.getuid()}"
+    # Unregister an older definition before loading the newly written plist.
+    subprocess.run(
+        ["launchctl", "bootout", f"{domain}/{LAUNCH_AGENT_LABEL}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    result = subprocess.run(
+        ["launchctl", "bootstrap", domain, str(LAUNCH_AGENT_PATH)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode == 0 and not result.stdout.strip():
+        result.stdout = f"Installed and loaded {LAUNCH_AGENT_PATH}"
+    return result
 
 
 def uninstall_startup_task() -> subprocess.CompletedProcess[str]:
-    if os.name != "nt":
-        raise RuntimeError("Windows Task Scheduler is only available on Windows.")
-    return subprocess.run(
-        ["schtasks", "/Delete", "/TN", TASK_NAME, "/F"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    if os.name == "nt":
+        return subprocess.run(
+            ["schtasks", "/Delete", "/TN", TASK_NAME, "/F"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    if sys.platform != "darwin":
+        raise RuntimeError("Automatic startup is supported on Windows and macOS only.")
+
+    domain = f"gui/{os.getuid()}"
+    args = ["launchctl", "bootout", f"{domain}/{LAUNCH_AGENT_LABEL}"]
+    subprocess.run(args, capture_output=True, text=True, check=False)
+    existed = LAUNCH_AGENT_PATH.exists()
+    LAUNCH_AGENT_PATH.unlink(missing_ok=True)
+    message = f"Removed {LAUNCH_AGENT_PATH}" if existed else f"No LaunchAgent found at {LAUNCH_AGENT_PATH}"
+    return subprocess.CompletedProcess(args, 0, stdout=message, stderr="")
 
 
 def task_installed() -> bool:
-    if os.name != "nt":
-        return False
-    result = subprocess.run(
-        ["schtasks", "/Query", "/TN", TASK_NAME],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return result.returncode == 0
+    if os.name == "nt":
+        result = subprocess.run(
+            ["schtasks", "/Query", "/TN", TASK_NAME],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return result.returncode == 0
+    if sys.platform == "darwin":
+        return LAUNCH_AGENT_PATH.exists()
+    return False
+
+
+def startup_backend() -> str:
+    if os.name == "nt":
+        return "windows-task-scheduler"
+    if sys.platform == "darwin":
+        return "macos-launchagent"
+    return "unsupported"
 
 
 def service_status() -> dict[str, Any]:
@@ -408,7 +628,8 @@ def service_status() -> dict[str, Any]:
     return {
         "pid": pid,
         "running": is_pid_running(pid),
-        "task_installed": task_installed(),
+        "startup_installed": task_installed(),
+        "startup_backend": startup_backend(),
         "config_path": str(CONFIG_PATH),
         "env_path": str(ENV_PATH),
         "seen_state_path": str(seen_path),
@@ -425,18 +646,23 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run or manage the RSS-to-Notion background watcher.")
     parser.add_argument("--once", action="store_true", help="Run the watcher one time.")
     parser.add_argument("--watch", action="store_true", help="Run forever, sleeping between checks.")
+    parser.add_argument("--managed-watch", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--start", action="store_true", help="Start the background watcher.")
     parser.add_argument("--stop", action="store_true", help="Ask the background watcher to stop.")
     parser.add_argument("--status", action="store_true", help="Print background watcher status.")
-    parser.add_argument("--install-startup", action="store_true", help="Install a Windows task that starts at login.")
+    parser.add_argument("--install-startup", action="store_true", help="Start at login using Task Scheduler or launchd.")
     parser.add_argument("--install-boot", action="store_true", help="Install a Windows task that starts at boot.")
-    parser.add_argument("--uninstall-startup", action="store_true", help="Remove the Windows startup task.")
+    parser.add_argument("--uninstall-startup", action="store_true", help="Remove the login startup service.")
     parser.add_argument("--init-env", action="store_true", help="Create an ignored .env template for local settings.")
     parser.add_argument("--limit", type=int, help="Limit feed items for --once.")
     args = parser.parse_args()
 
     if args.watch:
         watch_forever()
+        return 0
+    if args.managed_watch:
+        if not is_pid_running(read_pid()):
+            watch_forever()
         return 0
     if args.once:
         result = run_once(item_limit=args.limit)
@@ -454,11 +680,17 @@ def main() -> int:
         print("stopped" if stop_background() else "stop-requested")
         return 0
     if args.install_startup or args.install_boot:
-        result = install_startup_task("boot" if args.install_boot else "logon")
+        try:
+            result = install_startup_task("boot" if args.install_boot else "logon")
+        except RuntimeError as exc:
+            parser.error(str(exc))
         print((result.stdout or result.stderr).strip())
         return result.returncode
     if args.uninstall_startup:
-        result = uninstall_startup_task()
+        try:
+            result = uninstall_startup_task()
+        except RuntimeError as exc:
+            parser.error(str(exc))
         print((result.stdout or result.stderr).strip())
         return 0 if result.returncode in {0, 1} else result.returncode
     if args.init_env:
@@ -468,7 +700,8 @@ def main() -> int:
     status = service_status()
     print(
         f"running={status['running']} pid={status['pid'] or ''} "
-        f"task_installed={status['task_installed']} config={status['config_path']} "
+        f"startup_installed={status['startup_installed']} startup_backend={status['startup_backend']} "
+        f"config={status['config_path']} "
         f"env={status['env_path']} seen_state={status['seen_state_path']} "
         f"seen_state_max_items={status['seen_state_max_items']} "
         f"rss_fetch_retries={status['rss_fetch_retries']} "
