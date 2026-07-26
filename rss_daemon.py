@@ -404,7 +404,6 @@ def windows_boot_task_xml() -> bytes:
     principal = element(principals, "Principal")
     principal.set("id", "System")
     element(principal, "UserId", "S-1-5-18")
-    element(principal, "LogonType", "ServiceAccount")
     element(principal, "RunLevel", "HighestAvailable")
 
     settings = element(task, "Settings")

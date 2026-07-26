@@ -18,9 +18,8 @@ class WindowsStartupTests(unittest.TestCase):
         root = ET.fromstring(rss_daemon.windows_boot_task_xml())
 
         self.assertEqual(root.findtext("task:Principals/task:Principal/task:UserId", namespaces=TASK_NAMESPACE), "S-1-5-18")
-        self.assertEqual(
-            root.findtext("task:Principals/task:Principal/task:LogonType", namespaces=TASK_NAMESPACE),
-            "ServiceAccount",
+        self.assertIsNone(
+            root.find("task:Principals/task:Principal/task:LogonType", namespaces=TASK_NAMESPACE),
         )
         self.assertEqual(root.findtext("task:Triggers/task:BootTrigger/task:Delay", namespaces=TASK_NAMESPACE), "PT1M")
         self.assertEqual(root.findtext("task:Triggers/task:LogonTrigger/task:Delay", namespaces=TASK_NAMESPACE), "PT30S")
