@@ -48,6 +48,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "notion_data_source_id": "",
     "notion_data_source_name": "",
     "notion_database_name": rss_watcher.DEFAULT_DATABASE_NAME,
+    "notion_request_retries": rss_watcher.DEFAULT_NOTION_REQUEST_RETRIES,
+    "notion_retry_delay_seconds": rss_watcher.DEFAULT_NOTION_RETRY_DELAY_SECONDS,
     "rss_url": rss_watcher.DEFAULT_RSS_URL,
     "rss_source_name": rss_watcher.DEFAULT_SOURCE_NAME,
     "rss_user_agent": "",
@@ -67,6 +69,8 @@ ENV_OVERRIDES = {
     "notion_data_source_id": "NOTION_DATA_SOURCE_ID",
     "notion_data_source_name": "NOTION_DATA_SOURCE_NAME",
     "notion_database_name": "NOTION_DATABASE_NAME",
+    "notion_request_retries": "NOTION_REQUEST_RETRIES",
+    "notion_retry_delay_seconds": "NOTION_RETRY_DELAY_SECONDS",
     "rss_url": "RSS_URL",
     "rss_source_name": "RSS_SOURCE_NAME",
     "rss_user_agent": "RSS_USER_AGENT",
@@ -86,6 +90,8 @@ NOTION_DATABASE_ID=
 NOTION_DATA_SOURCE_ID=
 NOTION_DATA_SOURCE_NAME=
 NOTION_DATABASE_NAME=RSS Feeds
+NOTION_REQUEST_RETRIES=3
+NOTION_RETRY_DELAY_SECONDS=2
 RSS_URL=https://eprint.iacr.org/rss/rss.xml?format=nonstandard
 RSS_SOURCE_NAME=IACR ePrint
 RSS_USER_AGENT=
@@ -104,6 +110,8 @@ def normalize_config(config: dict[str, Any]) -> dict[str, Any]:
     normalized = DEFAULT_CONFIG | {key: config.get(key, value) for key, value in DEFAULT_CONFIG.items()}
     integer_defaults = {
         "interval_minutes": 60,
+        "notion_request_retries": rss_watcher.DEFAULT_NOTION_REQUEST_RETRIES,
+        "notion_retry_delay_seconds": rss_watcher.DEFAULT_NOTION_RETRY_DELAY_SECONDS,
         "seen_state_max_items": rss_watcher.DEFAULT_SEEN_STATE_MAX_ITEMS,
         "rss_fetch_retries": rss_watcher.DEFAULT_FETCH_RETRIES,
         "rss_fetch_retry_delay_seconds": rss_watcher.DEFAULT_FETCH_RETRY_DELAY_SECONDS,
@@ -111,6 +119,7 @@ def normalize_config(config: dict[str, Any]) -> dict[str, Any]:
         "log_backup_count": 3,
     }
     minimums = {
+        "notion_retry_delay_seconds": 0,
         "rss_fetch_retry_delay_seconds": 0,
     }
     for key, default in integer_defaults.items():
@@ -185,6 +194,8 @@ def watcher_environment(config: dict[str, Any]):
         "NOTION_DATA_SOURCE_ID": config["notion_data_source_id"],
         "NOTION_DATA_SOURCE_NAME": config["notion_data_source_name"],
         "NOTION_DATABASE_NAME": config["notion_database_name"],
+        "NOTION_REQUEST_RETRIES": str(config["notion_request_retries"]),
+        "NOTION_RETRY_DELAY_SECONDS": str(config["notion_retry_delay_seconds"]),
         "RSS_URL": config["rss_url"],
         "RSS_SOURCE_NAME": config["rss_source_name"],
         "RSS_USER_AGENT": config["rss_user_agent"],
@@ -319,6 +330,8 @@ def watch_forever() -> None:
                 )
             except rss_watcher.TransientRSSFetchError as exc:
                 logger.warning("Run skipped after transient RSS fetch failure: %s", exc)
+            except rss_watcher.TransientNotionAPIError as exc:
+                logger.warning("Run skipped after transient Notion API failure: %s", exc)
             except Exception:
                 logger.exception("Run failed.")
             interval_seconds = int(config["interval_minutes"]) * 60
@@ -635,6 +648,8 @@ def service_status() -> dict[str, Any]:
         "seen_state_max_items": config["seen_state_max_items"],
         "rss_fetch_retries": config["rss_fetch_retries"],
         "rss_fetch_retry_delay_seconds": config["rss_fetch_retry_delay_seconds"],
+        "notion_request_retries": config["notion_request_retries"],
+        "notion_retry_delay_seconds": config["notion_retry_delay_seconds"],
         "log_path": str(LOG_PATH),
         "log_max_bytes": config["log_max_bytes"],
         "log_backup_count": config["log_backup_count"],
@@ -705,6 +720,8 @@ def main() -> int:
         f"seen_state_max_items={status['seen_state_max_items']} "
         f"rss_fetch_retries={status['rss_fetch_retries']} "
         f"rss_fetch_retry_delay_seconds={status['rss_fetch_retry_delay_seconds']} log={status['log_path']} "
+        f"notion_request_retries={status['notion_request_retries']} "
+        f"notion_retry_delay_seconds={status['notion_retry_delay_seconds']} "
         f"log_max_bytes={status['log_max_bytes']} log_backup_count={status['log_backup_count']}"
     )
     return 0

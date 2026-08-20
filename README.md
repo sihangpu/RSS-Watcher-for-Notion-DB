@@ -19,6 +19,8 @@ Set these environment variables:
 | `NOTION_DATA_SOURCE_NAME` | no | Data source name to choose when a database has multiple data sources. |
 | `NOTION_DATABASE_ID` | no | Parent Notion database ID. With newer Notion API versions, the watcher resolves this to its data source. If omitted, it searches for a database named by `NOTION_DATABASE_NAME`. |
 | `NOTION_DATABASE_NAME` | no | Database title to find through Notion search. Defaults to `RSS Feeds`. |
+| `NOTION_REQUEST_RETRIES` | no | Attempts for transient failures on safely repeatable Notion API requests. Defaults to `3`. Page creation is never blindly retried. |
+| `NOTION_RETRY_DELAY_SECONDS` | no | Delay between transient Notion API attempts. Defaults to `2`; set to `0` to retry immediately. |
 | `RSS_URL` | no | RSS URL to ingest. Defaults to the IACR ePrint feed above. |
 | `RSS_SOURCE_NAME` | no | Source label written to Notion. Defaults to `IACR ePrint`. |
 | `RSS_LIMIT` | no | Maximum items to process from the feed. Defaults to all items. |
@@ -57,7 +59,7 @@ Set `RSS_BOOTSTRAP_SEEN=0` only if you intentionally want the first run to impor
 The seen-state file is a rolling local cache capped by `RSS_SEEN_STATE_MAX_ITEMS`. Keep this value larger than the largest feed window you expect to see; if an old deleted item ages out of the cache and later appears in the RSS feed again, it may be eligible for import again.
 
 List-valued feed fields, such as authors and categories, are written as clean text or native Notion select values instead of Python list formatting like `['value']`.
-The RSS item abstract/description is also written into the Notion page body as a paragraph, truncated to 2000 characters.
+The RSS item abstract/description is also written into the Notion page body as a paragraph, truncated to Notion's 2000 UTF-16 code-unit limit.
 Inline math surrounded with `$...$` in the description is sent to Notion as equation rich text.
 
 ## Run
@@ -106,6 +108,8 @@ Fill in at least these values:
 NOTION_TOKEN=secret_...
 NOTION_DATA_SOURCE_ID=
 NOTION_DATABASE_NAME=RSS Feeds
+NOTION_REQUEST_RETRIES=3
+NOTION_RETRY_DELAY_SECONDS=2
 RSS_URL=https://eprint.iacr.org/rss/rss.xml?format=nonstandard
 RSS_SOURCE_NAME=IACR ePrint
 RSS_INTERVAL_MINUTES=60
@@ -139,6 +143,7 @@ Token-bearing local files such as `.env`, `.env.*`, and `rss_config.json` are ig
 The seen-state file `rss_seen_state.json` is also ignored by git and should stay on the machine running the daemon.
 Logs are written to `rss_watcher.log`, which is also ignored. The daemon rotates logs at `RSS_LOG_MAX_BYTES` and keeps `RSS_LOG_BACKUP_COUNT` old files.
 Transient RSS network failures are retried according to `RSS_FETCH_RETRIES`; if all attempts fail, the daemon skips that run, logs a warning, and tries again on the next interval.
+Transient failures on safely repeatable Notion reads and queries use `NOTION_REQUEST_RETRIES`. Page creation is not automatically replayed after an ambiguous network failure, which avoids duplicate pages; the daemon logs a warning and checks again on the next interval.
 
 `--install-startup` writes `~/Library/LaunchAgents/com.rss-notion.watcher.plist`, loads it with `launchctl`, and starts the watcher for the current macOS login session. It does not store the Notion token in the plist; settings continue to come from the ignored `.env` file. A pre-login system LaunchDaemon would require administrator privileges and is intentionally not installed.
 

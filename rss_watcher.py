@@ -6,6 +6,7 @@ from __future__ import annotations
 import datetime as dt
 import email.utils
 import html
+import http.client
 import json
 import os
 import re
@@ -49,10 +50,13 @@ BROWSER_USER_AGENT = (
 RSS_ACCEPT_HEADER = "application/rss+xml, application/xml;q=0.9, text/xml;q=0.8, */*;q=0.7"
 DEFAULT_FETCH_RETRIES = 3
 DEFAULT_FETCH_RETRY_DELAY_SECONDS = 5
+DEFAULT_NOTION_REQUEST_RETRIES = 3
+DEFAULT_NOTION_RETRY_DELAY_SECONDS = 2
 ABSTRACT_CHARACTER_LIMIT = 2000
 NOTION_TEXT_LIMIT = 2000
 NOTION_EQUATION_LIMIT = 1000
 NOTION_RICH_TEXT_LIMIT = 100
+RETRYABLE_NOTION_STATUS_CODES = {429, 500, 502, 503, 504}
 ROOT = Path(__file__).resolve().parent
 DEFAULT_SEEN_STATE_PATH = ROOT / "rss_seen_state.json"
 TRUE_VALUES = {"1", "true", "yes", "on"}
@@ -104,6 +108,15 @@ class NotionAPIError(RuntimeError):
         self.body = body
 
 
+class TransientNotionAPIError(RuntimeError):
+    def __init__(self, method: str, url: str, attempts: int, reason: BaseException) -> None:
+        super().__init__(f"Notion API {method} {url} failed after {attempts} attempts: {reason}")
+        self.method = method
+        self.url = url
+        self.attempts = attempts
+        self.reason = reason
+
+
 class TransientRSSFetchError(RuntimeError):
     def __init__(self, url: str, attempts: int, reason: BaseException) -> None:
         super().__init__(f"RSS fetch failed after {attempts} attempts for {url}: {reason}")
@@ -129,24 +142,54 @@ def env_int(name: str, default: int, minimum: int = 1) -> int:
         return default
 
 
-def request_json(url: str, token: str, method: str = "GET", payload: dict[str, Any] | None = None) -> dict[str, Any]:
+def request_json(
+    url: str,
+    token: str,
+    method: str = "GET",
+    payload: dict[str, Any] | None = None,
+    *,
+    retry_safe: bool = True,
+) -> dict[str, Any]:
     data = None if payload is None else json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method=method,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-            "Notion-Version": os.getenv("NOTION_VERSION") or DEFAULT_NOTION_VERSION,
-        },
+    configured_attempts = env_int("NOTION_REQUEST_RETRIES", DEFAULT_NOTION_REQUEST_RETRIES)
+    attempts = configured_attempts if retry_safe else 1
+    retry_delay_seconds = env_int(
+        "NOTION_RETRY_DELAY_SECONDS",
+        DEFAULT_NOTION_RETRY_DELAY_SECONDS,
+        minimum=0,
     )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise NotionAPIError(method, url, exc.code, body) from exc
+    for attempt in range(1, attempts + 1):
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method=method,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "Notion-Version": os.getenv("NOTION_VERSION") or DEFAULT_NOTION_VERSION,
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            if exc.code not in RETRYABLE_NOTION_STATUS_CODES:
+                raise NotionAPIError(method, url, exc.code, body) from exc
+            reason: BaseException = NotionAPIError(method, url, exc.code, body)
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            ConnectionError,
+            ssl.SSLError,
+            http.client.HTTPException,
+        ) as exc:
+            reason = exc
+        if attempt >= attempts:
+            raise TransientNotionAPIError(method, url, attempts, reason) from reason
+        if retry_delay_seconds:
+            time.sleep(retry_delay_seconds)
+    raise AssertionError("Notion request retry loop exited unexpectedly")
 
 
 def fetch_text(url: str) -> str:
@@ -172,7 +215,13 @@ def fetch_text(url: str) -> str:
                 f"if the origin still blocks the runtime IP, run from an allowed network or configure RSS_USER_AGENT. "
                 f"Response body starts with: {body!r}"
             ) from exc
-        except (urllib.error.URLError, TimeoutError, ConnectionError, ssl.SSLError) as exc:
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            ConnectionError,
+            ssl.SSLError,
+            http.client.HTTPException,
+        ) as exc:
             if attempt >= attempts:
                 raise TransientRSSFetchError(url, attempts, exc) from exc
             if retry_delay_seconds:
@@ -282,21 +331,30 @@ def find_closing_math(value: str, start: int) -> int | None:
         index += 1
 
 
+def truncate_utf16(value: str, limit: int) -> str:
+    """Truncate text to the UTF-16 code-unit limit enforced by Notion."""
+    if limit <= 0:
+        return ""
+    return value.encode("utf-16-le")[: limit * 2].decode("utf-16-le", errors="ignore")
+
+
 def append_text(parts: list[dict[str, Any]], value: str) -> None:
     while value and len(parts) < NOTION_RICH_TEXT_LIMIT:
-        chunk = value[:NOTION_TEXT_LIMIT]
+        chunk = truncate_utf16(value, NOTION_TEXT_LIMIT)
+        if not chunk:
+            break
         parts.append({"type": "text", "text": {"content": chunk}})
-        value = value[NOTION_TEXT_LIMIT:]
+        value = value[len(chunk):]
 
 
 def append_equation(parts: list[dict[str, Any]], expression: str) -> None:
-    expression = expression.strip()[:NOTION_EQUATION_LIMIT]
+    expression = truncate_utf16(expression.strip(), NOTION_EQUATION_LIMIT)
     if expression and len(parts) < NOTION_RICH_TEXT_LIMIT:
         parts.append({"type": "equation", "equation": {"expression": expression}})
 
 
 def rich_text(value: Any, *, parse_math: bool = False, limit: int = NOTION_TEXT_LIMIT) -> list[dict[str, Any]]:
-    text = feed_text(value)[:limit]
+    text = truncate_utf16(feed_text(value), limit)
     if not text:
         return []
     if not parse_math:
@@ -354,10 +412,10 @@ def notion_value(property_type: str, value: Any) -> dict[str, Any] | None:
         return {"date": {"start": feed_text(value)}}
     if property_type == "select":
         name = first_feed_text(value)
-        return {"select": {"name": name[:100]}} if name else None
+        return {"select": {"name": truncate_utf16(name, 100)}} if name else None
     if property_type == "multi_select":
         values = value if isinstance(value, list) else [value]
-        options = [{"name": text[:100]} for item in values if (text := feed_text(item))]
+        options = [{"name": truncate_utf16(text, 100)} for item in values if (text := feed_text(item))]
         return {"multi_select": options} if options else None
     if property_type == "checkbox":
         return {"checkbox": bool(value)}
@@ -397,7 +455,7 @@ def build_properties(schema: dict[str, Any], item: FeedItem, source_name: str) -
 
 
 def page_children(item: FeedItem) -> list[dict[str, Any]]:
-    abstract = feed_text(item.summary)[:ABSTRACT_CHARACTER_LIMIT].strip()
+    abstract = truncate_utf16(feed_text(item.summary), ABSTRACT_CHARACTER_LIMIT).strip()
     if not abstract:
         return []
     return [
@@ -790,6 +848,7 @@ def create_new_items(
             token,
             "POST",
             build_page_payload(target.page_parent, target.schema, item, source_name),
+            retry_safe=False,
         )
         mark_seen(item, seen_state)
         save_seen_state(seen_state)
